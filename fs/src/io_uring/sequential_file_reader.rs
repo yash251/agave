@@ -901,7 +901,9 @@ impl RingOp<BuffersState> for ReadOp {
         } = self;
         let buffers = completion.context_mut();
 
-        let last_read_len = res? as IoSize;
+        // Direct IO reads may be aligned past `read_len` (see `entry()`), so the kernel can return
+        // more bytes than requested. Ignore them to never expose data past the read limit.
+        let last_read_len = (res? as IoSize).min(*read_len);
 
         let total_read_len = *buf_offset + last_read_len;
         let buf = mem::replace(buf, IoBufferChunk::empty());
@@ -1069,6 +1071,39 @@ mod tests {
         check_reading_file(4096, 16384, 4096, true);
         check_reading_file(16384, 4096, 4096, true);
         check_reading_file(16384, 16384, 4096, true);
+    }
+
+    #[test]
+    fn test_direct_io_read_limit_below_file_size() {
+        let file_size = 8192;
+        let mut temp_file = NamedTempFile::new().unwrap();
+        let pattern = write_test_pattern(file_size, &mut temp_file);
+
+        for (read_capacity, buf_capacity) in [(4096, 16384), (16384, 16384)] {
+            for read_limit in [2500, 4096, 6596, 8192, 12000] {
+                let mut reader = SequentialFileReaderBuilder::new()
+                    .use_direct_io(true)
+                    .read_capacity(read_capacity)
+                    .build(buf_capacity)
+                    .unwrap();
+                let file = OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_DIRECT)
+                    .open(temp_file.path())
+                    .unwrap();
+                reader
+                    .add_owned_file_to_prefetch(file, read_limit as FileSize)
+                    .unwrap();
+
+                let expected_len = read_limit.min(file_size);
+                assert_eq!(
+                    read_as_vec(&mut reader),
+                    pattern[..expected_len],
+                    "read_capacity {read_capacity}, read_limit {read_limit}"
+                );
+                assert_eq!(reader.get_file_offset(), expected_len as FileSize);
+            }
+        }
     }
 
     #[test]
